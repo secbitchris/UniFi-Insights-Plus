@@ -1,11 +1,12 @@
 """Coverage contracts for the migrated monitor; no live network or database."""
 import json
+from pathlib import Path
 import socket
 from unittest.mock import Mock
 
 import pytest
 
-from network_health import collect, read_snapshot
+from network_health import collect, read_snapshot, write_json
 from network_dns import assess
 import network_inventory
 
@@ -104,3 +105,56 @@ def test_live_sized_dns_override_inventory_is_not_discarded(tmp_path, monkeypatc
     out = collect(client, tmp_path, dns_assess=dns)
     assert out['controller_error'] is None
     assert out['counts']['ok'] == 1
+
+
+def test_large_snapshot_uses_bounded_writes_and_preserves_json_bytes(tmp_path, monkeypatch):
+    destination = tmp_path / 'history.json'
+    staging = tmp_path / 'history.json.tmp'
+    payload = [{'generated': 1000, 'watch': {'door': 'entrée' + 'x' * (3 * 64 * 1024)}}]
+    expected = json.dumps(payload, separators=(',', ':')).encode('utf-8')
+    original_open = Path.open
+    writes = []
+
+    def open_file(path, *args, **kwargs):
+        stream = original_open(path, *args, **kwargs)
+        if path != staging:
+            return stream
+        original_write = stream.write
+
+        def record_write(data):
+            writes.append(len(data))
+            return original_write(data)
+
+        stream.write = record_write
+        return stream
+
+    monkeypatch.setattr(Path, 'open', open_file)
+    write_json(destination, payload)
+
+    assert destination.read_bytes() == expected
+    assert len(writes) > 1
+    assert max(writes) <= 64 * 1024
+    assert sum(writes) == len(expected)
+    assert not staging.exists()
+
+
+def test_snapshot_write_failure_preserves_previous_json(tmp_path, monkeypatch):
+    destination = tmp_path / 'history.json'
+    staging = tmp_path / 'history.json.tmp'
+    previous = b'[{"generated":1000}]'
+    destination.write_bytes(previous)
+    original_open = Path.open
+
+    def open_file(path, *args, **kwargs):
+        stream = original_open(path, *args, **kwargs)
+        if path == staging:
+            def fail_write(data):
+                raise OSError('synthetic history write failure')
+            stream.write = fail_write
+        return stream
+
+    monkeypatch.setattr(Path, 'open', open_file)
+    with pytest.raises(OSError, match='synthetic history write failure'):
+        write_json(destination, [{'generated': 1300}])
+
+    assert destination.read_bytes() == previous

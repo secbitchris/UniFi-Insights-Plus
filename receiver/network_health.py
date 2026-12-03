@@ -33,7 +33,12 @@ CONTROLLER_CHECKS = (
 
 def write_json(path, data):
     tmp = path.with_suffix(path.suffix + '.tmp')
-    tmp.write_text(json.dumps(data, separators=(',', ':')))
+    encoded = memoryview(json.dumps(data, separators=(',', ':')).encode('utf-8'))
+    chunk_bytes = 64 * 1024
+    # ext4 uses the write length to size new page-cache folios.
+    with tmp.open('wb', buffering=chunk_bytes) as stream:
+        for offset in range(0, len(encoded), chunk_bytes):
+            stream.write(encoded[offset:offset + chunk_bytes])
     os.replace(tmp, path)
 
 
